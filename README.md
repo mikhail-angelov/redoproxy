@@ -40,11 +40,25 @@ When several containers use the same `redoproxy.domain`, RedoProxy groups them i
 | Label | Required | Description |
 |-------|----------|-------------|
 | `redoproxy.enabled` | yes | Set to `"true"` to register the container |
-| `redoproxy.domain` | yes | Domain name to route to this container |
+| `redoproxy.domain` | yes | One hostname or a comma-separated list such as `example.com, en.example.com`. Each name gets its own route and TLS certificate. |
 | `redoproxy.port` | yes | Internal container port to proxy traffic to |
 | `redoproxy.max_body_size` | no | Maximum request body size in bytes for this domain. Unset or `0` disables the limit |
 | `redoproxy.concurrent_requests_limit` | no | Maximum number of in-flight requests for this domain. Unset or `0` disables the limit |
+| `redoproxy.rate_per_second` | no | Sustained requests per second per domain and peer IP. Unset or `0` disables the limit |
+| `redoproxy.rate_burst` | no | Maximum tokens per IP. Defaults to one second of traffic. Has no effect without a rate |
+| `redoproxy.allow_upgrade` | no | Set to `"true"` for services using HTTP Upgrade, including WebSocket. Default is off |
 | `redoproxy.timeout` | no | Upstream request timeout in seconds for this domain. Bounds how long the proxy waits for a slow backend before returning `504`. Unset or `0` uses the proxy default (30s) |
+
+**Before upgrading**, mark every service that needs WebSocket or another HTTP Upgrade protocol with
+`redoproxy.allow_upgrade: "true"`. Other domains reject upgrades with 403.
+Keep labels consistent across replicas of a domain. A shared proxy should terminate TLS itself
+and receive connections directly from clients. The IP quota uses the TCP peer, ignoring forwarded headers.
+
+For example, `redoproxy.rate_per_second: "20"` and `redoproxy.rate_burst: "120"` allow a fresh client
+120 immediate requests and replenish 20 tokens each second. An exhausted bucket returns 429 with
+`Retry-After: 1`. Each domain keeps up to 10,000 IPs per proxy process. New IPs get 429 at capacity.
+Requests trigger a sweep at most once a minute to remove replenished buckets. Unchanged discovery
+polls keep counters. Replacing a route group or restarting the proxy resets them.
 
 Only containers in the same Docker network as RedoProxy are discovered. Currently only a single network is supported.
 
@@ -215,11 +229,27 @@ environment:
 - **Let's Encrypt TLS** — automatic certificate issuance and renewal via autocert
 - **HTTP ACME challenge server** — serves HTTP-01 challenges alongside a 301 redirect to HTTPS
 - **Health check endpoint** — `/health` returns `200 OK` on the HTTP server (before TLS)
-- **Access logging** — structured logs via `log/slog` with method, host, path, status, duration, bytes, remote address, and user agent
+- **Access logging** — structured logs via `log/slog` with method, host, path, status, duration, bytes, remote address, and proxy-generated request ID. Query strings, cookies and user agents are omitted
 - **Forwarded headers** — sets `X-Real-Ip`, `X-Forwarded-For`, `X-Forwarded-Host`, `X-Forwarded-Proto`, `X-Request-Id`
-- **Per-domain limits** — optional body-size and concurrent-request limits from Docker labels
+- **Per-domain limits** — optional body-size, IP rate and concurrent-request limits from Docker labels
 - **Auto-network detection** — when `DOCKER_NETWORK` is not set, detects its own network from the Docker API
 - **Minimal dependencies** — only depends on `golang.org/x/crypto` (autocert)
+
+## Production logs
+
+The production Compose file sends logs to the Linux host journal with tag `redoproxy`.
+Install the updated Compose file on the host as part of deployment. Pulling a new image alone
+will keep the old log driver. The edge replaces inbound `X-Request-Id` and passes its own ID to
+both the upstream and the client. Search with `journalctl -t redoproxy --since "7 days ago" -o cat`.
+Access logs include the URL path. Keep credentials out of path segments.
+
+Check persistent storage, free space and journal policy before rollout. The optional
+[`60-redoproxy-capacity.conf`](docs/60-redoproxy-capacity.conf) is a host-wide drop-in for
+`/etc/systemd/journald.conf.d/`. It raises the shared budget on a host currently using 128 MiB
+to 512 MiB. It leaves the host retention period unchanged. Apply separately after review.
+Verify the earliest retained records again under real traffic. A size budget cannot guarantee
+seven days of history. See [Docker journald](https://docs.docker.com/engine/logging/drivers/journald/)
+and [journald.conf](https://www.freedesktop.org/software/systemd/man/latest/journald.conf.html).
 
 ## Why I built this / tradeoffs
 

@@ -16,9 +16,7 @@ func TestConnectionLimitMiddlewarePassesWhenNoLimit(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	})
 
-	handler := ConcurrentRequestsLimitMiddleware(next, func(host string) (int, error) {
-		return 0, nil
-	})
+	handler := ConcurrentRequestsLimitMiddleware(next, func(*http.Request) int { return 0 })
 
 	req := httptest.NewRequest(http.MethodGet, "http://example.com/test", nil)
 	rr := httptest.NewRecorder()
@@ -39,9 +37,7 @@ func TestConnectionLimitMiddlewareRejectsWhenLimitExceeded(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	})
 
-	handler := ConcurrentRequestsLimitMiddleware(next, func(host string) (int, error) {
-		return 1, nil
-	})
+	handler := ConcurrentRequestsLimitMiddleware(next, func(*http.Request) int { return 1 })
 
 	req1 := httptest.NewRequest(http.MethodGet, "http://example.com/test", nil)
 	rr1 := httptest.NewRecorder()
@@ -65,9 +61,7 @@ func TestConnectionLimitMiddlewareReleasesSlot(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	})
 
-	handler := ConcurrentRequestsLimitMiddleware(next, func(host string) (int, error) {
-		return 1, nil
-	})
+	handler := ConcurrentRequestsLimitMiddleware(next, func(*http.Request) int { return 1 })
 
 	req1 := httptest.NewRequest(http.MethodGet, "http://example.com/test", nil)
 	rr1 := httptest.NewRecorder()

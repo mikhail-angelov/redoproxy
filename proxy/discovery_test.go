@@ -417,7 +417,7 @@ func TestBuildRouteMapParsesTimeoutLabel(t *testing.T) {
 			State: "running",
 			Labels: map[string]string{
 				"redoproxy.enabled": "true",
-				"redoproxy.domain":  "slow.example.com",
+				"redoproxy.domain":  "slow.example.com, EN.Example.com, ,slow.example.com",
 				"redoproxy.port":    "8765",
 				"redoproxy.timeout": "120",
 			},
@@ -440,6 +440,10 @@ func TestBuildRouteMapParsesTimeoutLabel(t *testing.T) {
 
 	routes := buildRouteMap(containers)
 
+	assert.Len(t, routes, 3)
+	assert.Len(t, routes["slow.example.com"].Upstreams, 1)
+	assert.Equal(t, routes["slow.example.com"].Upstreams, routes["en.example.com"].Upstreams)
+	assert.Equal(t, 120*time.Second, routes["en.example.com"].Timeout)
 	assert.Equal(t, 120*time.Second, routes["slow.example.com"].Timeout)
 	// Unset label → zero, so the proxy applies its default at request time.
 	assert.Equal(t, time.Duration(0), routes["fast.example.com"].Timeout)

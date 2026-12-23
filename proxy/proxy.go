@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/mikhail-angelov/redoproxy/proxy/middleware"
+	"golang.org/x/net/http/httpguts"
 )
 
 // defaultUpstreamTimeout bounds a single upstream request when a route does not
@@ -40,8 +41,9 @@ func NewHttpProxy(addr string, matcher RouteMatcher) *HTTPProxy {
 	}
 
 	var handler http.Handler = http.HandlerFunc(p.handleHTTP)
-	handler = middleware.BodySizeLimitMiddleware(handler, p.getMaxRequestBodySize)
-	handler = middleware.ConcurrentRequestsLimitMiddleware(handler, p.getConcurrentRequestsLimit)
+	handler = middleware.BodySizeLimitMiddleware(handler, func(r *http.Request) int64 { return routeFor(r).MaxBodySize })
+	handler = middleware.ConcurrentRequestsLimitMiddleware(handler, func(r *http.Request) int { return routeFor(r).ConcurrentRequestsLimit })
+	handler = p.resolveRoute(handler)
 	handler = middleware.LoggingMiddleware(handler)
 	handler = middleware.HealthMiddleware(handler)
 	handler = middleware.RequestIDMiddleware(handler)
@@ -137,11 +139,31 @@ func (p *HTTPProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	p.handler.ServeHTTP(w, r)
 }
 
-func (p *HTTPProxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
+type routeKey struct{}
 
-	group, ok := p.Matcher.LookupGroup(r.Host)
-	if !ok {
-		http.Error(w, "route not found", http.StatusNotFound)
+func routeFor(r *http.Request) *RouteGroup {
+	return r.Context().Value(routeKey{}).(*RouteGroup)
+}
+
+// Use one discovery snapshot for all limits and upstream selection.
+func (p *HTTPProxy) resolveRoute(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		group, ok := p.Matcher.LookupGroup(r.Host)
+		if !ok {
+			http.Error(w, "route not found", http.StatusNotFound)
+			return
+		}
+		if group.allowRequest(w, r) {
+			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), routeKey{}, group)))
+		}
+	})
+}
+
+func (p *HTTPProxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
+	group := routeFor(r)
+	upgrade := r.Header.Get("Upgrade") != "" && httpguts.HeaderValuesContainsToken(r.Header.Values("Connection"), "upgrade")
+	if upgrade && !group.AllowUpgrade {
+		http.Error(w, "upgrade not allowed", http.StatusForbidden)
 		return
 	}
 
@@ -162,11 +184,12 @@ func (p *HTTPProxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	if timeout <= 0 {
 		timeout = defaultUpstreamTimeout
 	}
-	if r.Header.Get("Upgrade") == "" {
+	if !upgrade {
 		ctx, cancel := context.WithTimeout(r.Context(), timeout)
 		defer cancel()
 		r = r.WithContext(ctx)
-		if err := http.NewResponseController(w).SetWriteDeadline(time.Now().Add(timeout)); err != nil {
+		// Give the error handler time to flush a 504 after the upstream deadline.
+		if err := http.NewResponseController(w).SetWriteDeadline(time.Now().Add(timeout + time.Second)); err != nil {
 			slog.Warn("set write deadline failed", "host", r.Host, "err", err)
 		}
 	}
@@ -193,6 +216,11 @@ func (p *HTTPProxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 
 			preq.SetXForwarded()
+		},
+		ModifyResponse: func(res *http.Response) error {
+			// The edge already set the authoritative ID on the client response.
+			res.Header.Del(middleware.RequestIDHeader)
+			return nil
 		},
 		ErrorHandler: func(w http.ResponseWriter, req *http.Request, err error) {
 			var maxBytesErr *http.MaxBytesError
@@ -233,21 +261,4 @@ func (p *HTTPProxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	rp.ServeHTTP(w, r)
-}
-
-func (p *HTTPProxy) getMaxRequestBodySize(host string) (int64, error) {
-
-	route, ok := p.Matcher.LookupGroup(host)
-	if !ok {
-		return 0, fmt.Errorf("invalid host: %s", host)
-	}
-	return route.MaxBodySize, nil
-}
-func (p *HTTPProxy) getConcurrentRequestsLimit(host string) (int, error) {
-
-	route, ok := p.Matcher.LookupGroup(host)
-	if !ok {
-		return 0, fmt.Errorf("invalid host: %s", host)
-	}
-	return route.ConcurrentRequestsLimit, nil
 }

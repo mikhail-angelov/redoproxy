@@ -16,9 +16,7 @@ func TestBodySizeLimitMiddlewarePassesWhenBodyWithinLimit(t *testing.T) {
 	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		called = true
 	})
-	handler := BodySizeLimitMiddleware(next, func(host string) (int64, error) {
-		return 10, nil
-	})
+	handler := BodySizeLimitMiddleware(next, func(*http.Request) int64 { return 10 })
 	req := httptest.NewRequest("POST", "/upload", strings.NewReader("test"))
 	rr := httptest.NewRecorder()
 	handler.ServeHTTP(rr, req)
@@ -35,9 +33,7 @@ func TestBodySizeLimitMiddlewarePassesWhenWithLimit(t *testing.T) {
 
 		http.Error(w, "request body is too large", http.StatusRequestEntityTooLarge)
 	})
-	handler := BodySizeLimitMiddleware(next, func(host string) (int64, error) {
-		return 1, nil
-	})
+	handler := BodySizeLimitMiddleware(next, func(*http.Request) int64 { return 1 })
 	req := httptest.NewRequest("POST", "/upload", strings.NewReader("test"))
 	req.ContentLength = -1 // simulate streaming/chunked request
 	rr := httptest.NewRecorder()

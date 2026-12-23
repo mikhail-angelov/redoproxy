@@ -2,6 +2,10 @@ services:
   redoproxy:
     image: ghcr.io/mikhail-angelov/redoproxy:latest
     restart: unless-stopped
+    logging:
+      driver: journald
+      options:
+        tag: "redoproxy"
     ports:
       - "80:80"
       - "443:443"

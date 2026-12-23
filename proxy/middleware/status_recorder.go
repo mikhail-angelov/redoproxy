@@ -21,6 +21,9 @@ func newStatusRecorder(w http.ResponseWriter) *StatusRecorder {
 	}
 }
 
+// Let http.ResponseController reach the server's write deadline.
+func (r *StatusRecorder) Unwrap() http.ResponseWriter { return r.ResponseWriter }
+
 func (r *StatusRecorder) WriteHeader(status int) {
 	if r.wroteHeader {
 		return

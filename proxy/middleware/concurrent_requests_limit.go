@@ -7,7 +7,7 @@ import (
 	"sync"
 )
 
-type GetConcurrentRequestsLimit func(host string) (int, error)
+type GetConcurrentRequestsLimit func(*http.Request) int
 
 func ConcurrentRequestsLimitMiddleware(next http.Handler, getConcurrentRequestsLimit GetConcurrentRequestsLimit) http.Handler {
 	var mu sync.Mutex
@@ -21,13 +21,14 @@ func ConcurrentRequestsLimitMiddleware(next http.Handler, getConcurrentRequestsL
 		}
 		host := normalizeHost(r.Host)
 
-		limit, err := getConcurrentRequestsLimit(host)
-		if err != nil || limit <= 0 {
+		limit := getConcurrentRequestsLimit(r)
+		if limit <= 0 {
 			next.ServeHTTP(w, r)
 			return
 		}
 
 		if !tryAcquireConnectionSlot(active, &mu, host, limit) {
+			w.Header().Set("Retry-After", "1")
 			http.Error(w, "too many requests", http.StatusTooManyRequests)
 			return
 		}

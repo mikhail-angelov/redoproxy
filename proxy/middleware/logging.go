@@ -12,26 +12,30 @@ func LoggingMiddleware(next http.Handler) http.Handler {
 
 		rec := newStatusRecorder(w)
 
+		// ReverseProxy aborts interrupted streams by panicking with http.ErrAbortHandler.
+		// Leave that signal intact for net/http and retain the bytes already sent.
+		completed := false
+		defer func() {
+			if r.URL.Path != "/health" {
+				logAccess(r, rec.status, rec.bytes, time.Since(start), completed)
+			}
+		}()
 		next.ServeHTTP(rec, r)
-
-		if r.URL.Path != "/health" {
-			logAccess(r, rec.status, rec.bytes, time.Since(start))
-		}
+		completed = true
 	})
 }
 
-func logAccess(r *http.Request, status int, bytes int, duration time.Duration) {
+func logAccess(r *http.Request, status int, bytes int, duration time.Duration, completed bool) {
 	slog.Info(
 		"access",
 		"method", r.Method,
 		"host", r.Host,
 		"path", r.URL.Path,
-		"query", r.URL.RawQuery,
 		"status", status,
 		"bytes", bytes,
+		"completed", completed,
 		"duration_ms", duration.Milliseconds(),
 		"remote_addr", r.RemoteAddr,
-		"user_agent", r.UserAgent(),
-		"request_id", r.Header.Get("X-Request-Id"),
+		"request_id", RequestIDFromContext(r.Context()),
 	)
 }

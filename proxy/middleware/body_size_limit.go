@@ -4,7 +4,7 @@ import (
 	"net/http"
 )
 
-type GetBodySizeLimit func(host string) (int64, error)
+type GetBodySizeLimit func(*http.Request) int64
 
 func BodySizeLimitMiddleware(next http.Handler, getBodySizeLimit GetBodySizeLimit) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -13,8 +13,8 @@ func BodySizeLimitMiddleware(next http.Handler, getBodySizeLimit GetBodySizeLimi
 			next.ServeHTTP(w, r)
 			return
 		}
-		maxBodySize, err := getBodySizeLimit(r.Host)
-		if err != nil || maxBodySize <= 0 {
+		maxBodySize := getBodySizeLimit(r)
+		if maxBodySize <= 0 {
 			next.ServeHTTP(w, r)
 			return
 		}

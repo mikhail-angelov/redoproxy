@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mikhail-angelov/redoproxy/proxy/middleware"
 	"golang.org/x/crypto/acme"
 	"golang.org/x/crypto/acme/autocert"
 )
@@ -166,19 +167,14 @@ func (s *SSL) Handler() http.Handler {
 			return
 		}
 
+		if group, ok := s.matcher.LookupGroup(r.Host); ok && !group.allowRequest(w, r) {
+			return
+		}
 		target := "https://" + r.Host + r.URL.RequestURI()
-
-		slog.Info(
-			"redirect http to https",
-			"host", r.Host,
-			"path", r.URL.Path,
-			"target", target,
-		)
-
 		http.Redirect(w, r, target, http.StatusMovedPermanently)
 	})
 
-	acmeHandler := s.manager.HTTPHandler(fallback)
+	acmeHandler := s.manager.HTTPHandler(middleware.RequestIDMiddleware(middleware.LoggingMiddleware(fallback)))
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/.well-known/acme-challenge/") {
@@ -199,6 +195,9 @@ func (s *SSL) RunHTTPChallengeServer(ctx context.Context) {
 		Addr:              s.httpAddr,
 		Handler:           s.Handler(),
 		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 
 	go func() {

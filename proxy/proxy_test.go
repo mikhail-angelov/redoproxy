@@ -2,7 +2,9 @@ package proxy
 
 import (
 	"bufio"
+	"bytes"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -105,7 +107,7 @@ func TestReverseProxy(t *testing.T) {
 	}
 
 	assert.True(t, backendCalled.Load())
-	assert.True(t, tm.calls.Load() >= 1)
+	assert.Equal(t, int32(1), tm.calls.Load())
 	assert.Equal(t, "example.com", tm.Host)
 	assert.Equal(t, http.StatusOK, res.StatusCode)
 	assert.Equal(t, "test-backend", res.Header.Get("X-Backend"))
@@ -211,9 +213,13 @@ func TestReverseProxyUpstreamConnectionRefused(t *testing.T) {
 	assert.Equal(t, http.StatusBadGateway, res.StatusCode)
 }
 
-func TestReverseProxyPreservesRequestID(t *testing.T) {
+func TestReverseProxyLogsGeneratedRequestIDWithoutQuery(t *testing.T) {
+	var logs bytes.Buffer
+	old := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	defer slog.SetDefault(old)
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		assert.Equal(t, "test-request-id", r.Header.Get(middleware.RequestIDHeader))
+		w.Header().Set("Seen-Id", r.Header.Get(middleware.RequestIDHeader))
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer backend.Close()
@@ -232,12 +238,18 @@ func TestReverseProxyPreservesRequestID(t *testing.T) {
 
 	req := httptest.NewRequest(http.MethodGet, "http://example.com/test", nil)
 	req.Header.Set(middleware.RequestIDHeader, "test-request-id")
+	req.URL.RawQuery = "token=private-value"
 
 	rr := httptest.NewRecorder()
 	proxy.ServeHTTP(rr, req)
 
 	assert.Equal(t, http.StatusOK, rr.Code)
-	assert.Equal(t, "test-request-id", rr.Header().Get(middleware.RequestIDHeader))
+	id := rr.Header().Get(middleware.RequestIDHeader)
+	assert.NotEmpty(t, id)
+	assert.NotEqual(t, "test-request-id", id)
+	assert.Equal(t, id, rr.Header().Get("Seen-Id"))
+	assert.Contains(t, logs.String(), "request_id="+id)
+	assert.NotContains(t, logs.String(), "private-value")
 }
 
 func TestReverseProxyHealth(t *testing.T) {
@@ -347,16 +359,18 @@ func TestReverseProxyRouteTimeout(t *testing.T) {
 		},
 		Result: true,
 	}
-	proxy := NewHttpProxy(":0", &tm)
-
-	req := httptest.NewRequest(http.MethodGet, "http://example.com/slow", nil)
-	rr := httptest.NewRecorder()
+	front := httptest.NewServer(NewHttpProxy(":0", &tm))
+	defer front.Close()
 
 	start := time.Now()
-	proxy.ServeHTTP(rr, req)
+	res, err := front.Client().Get(front.URL + "/slow")
 	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = res.Body.Close() }()
 
-	assert.Equal(t, http.StatusGatewayTimeout, rr.Code)
+	assert.Equal(t, http.StatusGatewayTimeout, res.StatusCode)
 	assert.Less(t, elapsed, 250*time.Millisecond, "should give up at the route timeout, not wait for the backend")
 }
 
@@ -389,6 +403,16 @@ func TestReverseProxyRouteTimeoutAllowsSlowUpstream(t *testing.T) {
 	assert.Equal(t, "ok", rr.Body.String())
 }
 
+func TestReverseProxyRejectsUpgradeByDefault(t *testing.T) {
+	p := NewHttpProxy(":0", &TestMatcher{Result: true, RouteGroup: &RouteGroup{Domain: "example.com"}})
+	req := httptest.NewRequest(http.MethodGet, "https://example.com/", nil)
+	req.Header.Set("Connection", "Upgrade")
+	req.Header.Set("Upgrade", "websocket")
+	rr := httptest.NewRecorder()
+	p.ServeHTTP(rr, req)
+	assert.Equal(t, http.StatusForbidden, rr.Code)
+}
+
 func TestReverseProxyUpgradeOutlivesRouteTimeout(t *testing.T) {
 	// A WebSocket stays open past the route timeout: the timeout bounds requests, not upgraded connections.
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -412,9 +436,10 @@ func TestReverseProxyUpgradeOutlivesRouteTimeout(t *testing.T) {
 
 	tm := TestMatcher{
 		RouteGroup: &RouteGroup{
-			Domain:    "example.com",
-			Upstreams: []Upstream{{Server: backend.URL}},
-			Timeout:   50 * time.Millisecond,
+			Domain:       "example.com",
+			Upstreams:    []Upstream{{Server: backend.URL}},
+			Timeout:      50 * time.Millisecond,
+			AllowUpgrade: true,
 		},
 		Result: true,
 	}
@@ -440,4 +465,48 @@ func TestReverseProxyUpgradeOutlivesRouteTimeout(t *testing.T) {
 	line, err := r.ReadString('\n')
 	assert.NoError(t, err)
 	assert.Equal(t, "ping\n", line)
+}
+
+func TestDomainRateLimit(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "https", r.Header.Get("X-Forwarded-Proto"))
+		assert.Equal(t, r.Host, r.Header.Get("X-Forwarded-Host"))
+		assert.Equal(t, r.Header.Get("X-Real-Ip"), r.Header.Get("X-Forwarded-For"))
+		assert.Contains(t, []string{"192.0.2.1", "192.0.2.2"}, r.Header.Get("X-Forwarded-For"))
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer backend.Close()
+	routes := buildRouteMap([]dockerContainer{{
+		Name: "app", State: "running", IP: "127.0.0.1", Port: 3000,
+		Labels: map[string]string{
+			"redoproxy.enabled": "true", "redoproxy.domain": "ru.example, en.example",
+			"redoproxy.rate_per_second": "1", "redoproxy.rate_burst": "2",
+		},
+	}})
+	for _, route := range routes {
+		route.Upstreams[0].Server = backend.URL
+	}
+	p := NewHttpProxy(":0", &Discovery{routeMap: routes})
+	send := func(host, remote, forwarded string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "https://"+host+"/", nil)
+		req.RemoteAddr = remote
+		req.Header.Set("X-Forwarded-For", forwarded)
+		rr := httptest.NewRecorder()
+		p.ServeHTTP(rr, req)
+		return rr
+	}
+	assert.Equal(t, 204, send("ru.example", "192.0.2.1:123", "192.0.2.9").Code)
+	assert.Equal(t, 204, send("ru.example", "192.0.2.1:456", "192.0.2.8").Code)
+	blocked := send("RU.example:443", "192.0.2.1:789", "192.0.2.7")
+	assert.Equal(t, 429, blocked.Code)
+	assert.Equal(t, "1", blocked.Header().Get("Retry-After"))
+	redirect := NewSSL(p.Matcher, "dev@example.com", t.TempDir(), ":8080", "").Handler()
+	req := httptest.NewRequest(http.MethodGet, "http://ru.example/", nil)
+	req.RemoteAddr = "192.0.2.1:123"
+	rr := httptest.NewRecorder()
+	redirect.ServeHTTP(rr, req)
+	assert.Equal(t, 429, rr.Code)
+	assert.NotEmpty(t, rr.Header().Get(middleware.RequestIDHeader))
+	assert.Equal(t, 204, send("en.example", "192.0.2.1:789", "192.0.2.7").Code)
+	assert.Equal(t, 204, send("ru.example", "192.0.2.2:789", "192.0.2.7").Code)
 }

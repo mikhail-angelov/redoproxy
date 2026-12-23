@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -29,6 +30,10 @@ type RouteGroup struct {
 	Upstreams               []Upstream
 	MaxBodySize             int64
 	ConcurrentRequestsLimit int
+	AllowUpgrade            bool
+	RatePerSecond           int
+	RateBurst               int
+	traffic                 ipBuckets
 	// Timeout bounds a single upstream request for this domain (see
 	// redoproxy.timeout label). Zero means "use the proxy default".
 	Timeout time.Duration
@@ -257,7 +262,10 @@ func sameRouteGroup(a, b *RouteGroup) bool {
 	if a.ConcurrentRequestsLimit != b.ConcurrentRequestsLimit {
 		return false
 	}
-	if a.Timeout != b.Timeout {
+	if a.RatePerSecond != b.RatePerSecond || a.RateBurst != b.RateBurst {
+		return false
+	}
+	if a.AllowUpgrade != b.AllowUpgrade || a.Timeout != b.Timeout {
 		return false
 	}
 	if len(a.Upstreams) != len(b.Upstreams) {
@@ -344,8 +352,14 @@ func buildRouteMap(containers []dockerContainer) map[string]*RouteGroup {
 			continue
 		}
 
-		domain := normalizeLookupHost(c.Labels["redoproxy.domain"])
-		if domain == "" {
+		var domains []string
+		for raw := range strings.SplitSeq(c.Labels["redoproxy.domain"], ",") {
+			domain := normalizeLookupHost(raw)
+			if domain != "" && !slices.Contains(domains, domain) {
+				domains = append(domains, domain)
+			}
+		}
+		if len(domains) == 0 {
 			slog.Warn("skip container route without domain", "container", c.Name)
 			continue
 		}
@@ -362,59 +376,76 @@ func buildRouteMap(containers []dockerContainer) map[string]*RouteGroup {
 
 		maxBodySize := parseInt64Label(c.Labels, "redoproxy.max_body_size", c.Name)
 		concurrentRequestsLimit := parseIntLabel(c.Labels, "redoproxy.concurrent_requests_limit", c.Name)
+		allowUpgrade := c.Labels["redoproxy.allow_upgrade"] == "true"
+		perSecond := parseIntLabel(c.Labels, "redoproxy.rate_per_second", c.Name)
+		burst := parseIntLabel(c.Labels, "redoproxy.rate_burst", c.Name)
+		if burst == 0 {
+			burst = perSecond
+		}
 		timeout := time.Duration(parseIntLabel(c.Labels, "redoproxy.timeout", c.Name)) * time.Second
 
-		group, ok := routes[domain]
-		if !ok {
-			group = &RouteGroup{
-				Domain:                  domain,
-				MaxBodySize:             maxBodySize,
-				ConcurrentRequestsLimit: concurrentRequestsLimit,
-				Timeout:                 timeout,
-			}
-			routes[domain] = group
-		} else {
-			if group.MaxBodySize != maxBodySize {
-				slog.Warn(
-					"conflicting max_body_size labels for same domain",
-					"domain", domain,
-					"existing", group.MaxBodySize,
-					"container", c.Name,
-					"value", maxBodySize,
-				)
+		for _, domain := range domains {
+			group, ok := routes[domain]
+			if !ok {
+				group = &RouteGroup{
+					Domain:                  domain,
+					MaxBodySize:             maxBodySize,
+					ConcurrentRequestsLimit: concurrentRequestsLimit,
+					AllowUpgrade:            allowUpgrade,
+					RatePerSecond:           perSecond,
+					RateBurst:               burst,
+					Timeout:                 timeout,
+				}
+				routes[domain] = group
+			} else {
+				if group.MaxBodySize != maxBodySize {
+					slog.Warn(
+						"conflicting max_body_size labels for same domain",
+						"domain", domain,
+						"existing", group.MaxBodySize,
+						"container", c.Name,
+						"value", maxBodySize,
+					)
+				}
+
+				if group.ConcurrentRequestsLimit != concurrentRequestsLimit {
+					slog.Warn(
+						"conflicting concurrent_requests_limit labels for same domain",
+						"domain", domain,
+						"existing", group.ConcurrentRequestsLimit,
+						"container", c.Name,
+						"value", concurrentRequestsLimit,
+					)
+				}
+
+				if group.AllowUpgrade != allowUpgrade {
+					slog.Warn("conflicting allow_upgrade labels for same domain", "domain", domain, "container", c.Name)
+				}
+				if group.RatePerSecond != perSecond || group.RateBurst != burst {
+					slog.Warn("conflicting rate limits for same domain", "domain", domain, "container", c.Name)
+				}
+				if group.Timeout != timeout {
+					slog.Warn(
+						"conflicting timeout labels for same domain",
+						"domain", domain,
+						"existing", group.Timeout,
+						"container", c.Name,
+						"value", timeout,
+					)
+				}
 			}
 
-			if group.ConcurrentRequestsLimit != concurrentRequestsLimit {
-				slog.Warn(
-					"conflicting concurrent_requests_limit labels for same domain",
-					"domain", domain,
-					"existing", group.ConcurrentRequestsLimit,
-					"container", c.Name,
-					"value", concurrentRequestsLimit,
-				)
-			}
+			group.Upstreams = append(group.Upstreams, Upstream{
+				Server: "http://" + net.JoinHostPort(c.IP, strconv.Itoa(c.Port)),
+			})
 
-			if group.Timeout != timeout {
-				slog.Warn(
-					"conflicting timeout labels for same domain",
-					"domain", domain,
-					"existing", group.Timeout,
-					"container", c.Name,
-					"value", timeout,
-				)
-			}
+			slog.Info(
+				"server added to route group",
+				"domain", domain,
+				"container", c.Name,
+				"upstreams", len(group.Upstreams),
+			)
 		}
-
-		group.Upstreams = append(group.Upstreams, Upstream{
-			Server: "http://" + net.JoinHostPort(c.IP, strconv.Itoa(c.Port)),
-		})
-
-		slog.Info(
-			"server added to route group",
-			"domain", domain,
-			"container", c.Name,
-			"upstreams", len(group.Upstreams),
-		)
 	}
 
 	return routes
